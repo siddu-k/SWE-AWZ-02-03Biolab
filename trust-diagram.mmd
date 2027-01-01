@@ -1,0 +1,104 @@
+flowchart TD
+    %% Styles
+    classDef aws fill:#FF9900,color:#fff,stroke:#333,stroke-width:2px
+    classDef biolab fill:#0066CC,color:#fff,stroke:#333,stroke-width:2px
+    classDef workspace fill:#00AA44,color:#fff,stroke:#333,stroke-width:2px
+    classDef storage fill:#FF6600,color:#fff,stroke:#333,stroke-width:2px
+    classDef denied fill:#CC0000,color:#fff,stroke:#333,stroke-width:2px,stroke-dasharray: 5 5
+    classDef boundary fill:#8844AA,color:#fff,stroke:#333,stroke-width:2px
+    classDef admin fill:#666666,color:#fff,stroke:#333,stroke-width:2px
+
+    %% Actors and Identities
+    LabAdmin[("Lab Administrator\nAWS Console / CLI")]
+    BioLabPlatform[["BioLab.run Platform\n(Google Cloud Identity)"]]
+    
+    %% AWS Account Boundary
+    subgraph AWSAccount["Laboratory AWS Account (123456789012)"]
+        direction TB
+        
+        %% Platform Connection Role
+        PlatformRole[["BioLabRunPlatformRole\n(Platform Connection Role)\nTrusts: BioLab.run Google Identity"]]
+        
+        %% Workspace A - Authorized
+        subgraph WorkspaceA["Workspace A (workspace-a)"]
+            direction TB
+            JobRoleA[["BioLabWorkspaceAJobRole\n(Workspace Job Role)\nPermissions Boundary: WorkspaceABoundary"]]
+            InputBucketA[("biolab-workspace-a-input\n(Input Bucket)")]
+            OutputBucketA[("biolab-workspace-a-output\n(Output Bucket)")]
+            BatchA[["AWS Batch Job\n(ECS Task)\nRole: BioLabWorkspaceAJobRole"]]
+        end
+        
+        %% Workspace B - Unauthorized
+        subgraph WorkspaceB["Workspace B (workspace-b)"]
+            direction TB
+            JobRoleB[["BioLabWorkspaceBJobRole\n(Workspace Job Role)\nPermissions Boundary: WorkspaceBBoundary"]]
+            InputBucketB[("biolab-workspace-b-input")]
+            OutputBucketB[("biolab-workspace-b-output")]
+        end
+        
+        %% Workspace C - Unauthorized
+        subgraph WorkspaceC["Workspace C (workspace-c)"]
+            direction TB
+            JobRoleC[["BioLabWorkspaceCJobRole\n(Workspace Job Role)\nPermissions Boundary: WorkspaceCBoundary"]]
+            InputBucketC[("biolab-workspace-c-input")]
+            OutputBucketC[("biolab-workspace-c-output")]
+        end
+        
+        %% Permissions Boundary
+        PermBoundary[["WorkspaceABoundary\n(Permissions Boundary)\nCaps max permissions to\nworkspace-a buckets only"]]
+        
+        %% Batch Execution Role (separate from job role)
+        BatchExecRole[["BatchExecutionRole\n(Job Execution Role)\nPulls images, writes logs\nNOT used for data access"]]
+    end
+    
+    %% External/Other
+    OtherBuckets[("Other S3 Buckets\n(Unrelated workspace data,\npublic buckets, etc.)")]
+    
+    %% Connections - Trust Flow
+    BioLabPlatform -.->|"1. STS AssumeRole\nExternalId: workspace-a\nShort-lived token (~1hr)"| PlatformRole
+    PlatformRole ==>|"2. AssumeRole\nReturns temp credentials\nSession: BioLabWorkspaceAJobRole"| JobRoleA
+    
+    %% Job Execution
+    JobRoleA ==>|"3. Batch starts job\nContainer assumes\nBioLabWorkspaceAJobRole"| BatchA
+    
+    %% Permissions Boundary
+    JobRoleA -.->|"Attached\nPermissions Boundary"| PermBoundary
+    PermBoundary -.->|"Caps max permissions\nto workspace-a S3 only"| JobRoleA
+    
+    %% Authorized Access (Solid green)
+    BatchA ==>|"ALLOWED: s3:ListBucket\ns3:GetBucketLocation\ns3:GetBucketVersioning"| InputBucketA
+    BatchA ==>|"ALLOWED: s3:GetObject\ns3:GetObjectVersion\n(Read input data)"| InputBucketA
+    BatchA ==>|"ALLOWED: s3:ListBucket\ns3:GetBucketLocation\ns3:GetBucketVersioning"| OutputBucketA
+    BatchA ==>|"ALLOWED: s3:PutObject\ns3:CreateMultipartUpload\ns3:UploadPart\ns3:CompleteMultipartUpload\n(Write output data)"| OutputBucketA
+    
+    %% Denied Access (Dashed red)
+    BatchA -.->|"DENIED: Cross-workspace\ns3:GetObject on workspace-b\nImplicit deny (no Allow)"| InputBucketB
+    BatchA -.->|"DENIED: Cross-workspace\ns3:PutObject on workspace-c\nImplicit deny (no Allow)"| OutputBucketC
+    BatchA -.->|"DENIED: DeleteObject\ns3:DeleteObject\nExplicit deny in boundary"| InputBucketA
+    BatchA -.->|"DENIED: Bucket admin\ns3:PutBucketPolicy\ns3:DeleteBucket\nExplicit deny in boundary"| InputBucketA
+    BatchA -.->|"DENIED: Unrelated buckets\nAny S3 action\nImplicit deny (no Allow)"| OtherBuckets
+    
+    %% Admin Revocation
+    LabAdmin ==>|"REVOKE ACCESS\nDelete/disable role\nUpdate trust policy\nDetach policies"| JobRoleA
+    LabAdmin ==>|"EMERGENCY: Delete\nPermissions Boundary\nor Platform Role"| PlatformRole
+    
+    %% Batch Execution Role (separate)
+    BatchExecRole -.->|"Separate role for\ninfrastructure tasks\nNOT for data access"| BatchA
+    
+    %% Styling
+    class BioLabPlatform biolab
+    class PlatformRole biolab
+    class JobRoleA workspace
+    class JobRoleB workspace
+    class JobRoleC workspace
+    class BatchA workspace
+    class InputBucketA storage
+    class OutputBucketA storage
+    class InputBucketB storage
+    class OutputBucketB storage
+    class InputBucketC storage
+    class OutputBucketC storage
+    class OtherBuckets storage
+    class PermBoundary boundary
+    class BatchExecRole aws
+    class LabAdmin admin
